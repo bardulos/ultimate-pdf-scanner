@@ -57,5 +57,7 @@ class PageTurn(
     /** Call after every shot (also manual ones): the next automatic shot needs a page turn first. */
     fun shot() { phase = Phase.TURN_PAGE; steadySince = -1L }
 
+    fun isStill(motion: Double): Boolean = motion <= motionLow
+
     fun reset() { phase = Phase.READY; steadySince = -1L; previous?.release(); previous = null }
 }

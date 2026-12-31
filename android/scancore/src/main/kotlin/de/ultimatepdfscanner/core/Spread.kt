@@ -194,7 +194,26 @@ object Spread {
         val p = fold.pos
         // a slanted gutter (thick book, perspective): shift the columns so the fold becomes the row p;
         // the text lines run along the columns in this frame, so they only move along themselves
-        val shift = foldShift(img, msk, p)
+        // fork: foldShift may follow the broad shading of a curled page instead of the gutter and move the
+        // cut into the left page (73 px, line ends lost): a sharp fold is left alone, and elsewhere the
+        // shifted cut is used only if it runs through fewer letters than the straight one. The line is
+        // then nudged by a few rows to where it crosses the fewest letters.
+        var cut = p
+        var shift: Pair<FloatArray, FloatArray>? = null
+        if (!fold.sharp) {
+            val ink = letterInk(img, msk)
+            val inkData = ByteArray(ink.rows() * ink.cols()).also { ink.get(0, 0, it) }
+            val reach = (img.rows() * NUDGE).toInt()
+            val rows = (0..reach step 4).flatMap { d -> listOf(p + d, p - d) }.filter { it > 0 && it < img.rows() }
+            var best = Int.MAX_VALUE
+            // nearest row first, the straight line before the shifted one: ties keep the simpler cut
+            for (candidate in listOf(null, foldShift(img, msk, p))) {
+                for (row in rows) {
+                    val crossed = inkOnCut(inkData, ink.cols(), ink.rows(), row, candidate?.second)
+                    if (crossed < best) { best = crossed; cut = row; shift = candidate }
+                }
+            }
+        }
         if (shift != null) {
             img = track(Dewarp.remap(img, shift.first, shift.second, img.cols(), img.rows()))
             msk = msk?.let { m ->
@@ -203,11 +222,37 @@ object Spread {
                 mat().also { Imgproc.remap(m, it, mx, my, Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0)) }
             }
         }
-        listOf(Range(0, p), Range(p, img.rows())).map { r ->
+        listOf(Range(0, cut), Range(cut, img.rows())).map { r ->
             img.rowRange(r).clone() to msk?.rowRange(r)?.clone()
         }
     }
 
+    /** Dark marks no bigger than letters (the long shadow line of the gutter is left out), on the paper. */
+    private fun MatScope.letterInk(img: Mat, mask: Mat?): Mat {
+        val ink = mat()
+        Imgproc.adaptiveThreshold(track(Enhance.toGray(img)), ink, 255.0, Imgproc.ADAPTIVE_THRESH_MEAN_C, Imgproc.THRESH_BINARY_INV, 31, 15.0)
+        mask?.let { Core.bitwise_and(ink, it, ink) }
+        val labels = mat(); val stats = mat()
+        val n = Imgproc.connectedComponentsWithStats(ink, labels, stats, mat(), 8, CvType.CV_32S)
+        val largest = 0.04 * img.rows()
+        val letter = BooleanArray(n) { i ->
+            i > 0 && stats.get(i, Imgproc.CC_STAT_WIDTH)[0] <= largest && stats.get(i, Imgproc.CC_STAT_HEIGHT)[0] <= largest
+        }
+        val ids = IntArray(labels.rows() * labels.cols()).also { labels.get(0, 0, it) }
+        return mat().also { out ->
+            out.create(labels.rows(), labels.cols(), CvType.CV_8U)
+            out.put(0, 0, ByteArray(ids.size) { if (letter[ids[it]]) 1 else 0 })
+        }
+    }
+
+    /** Letter pixels under the cut at row [p], moved per column by [offsets] (the y map of [foldShift]). */
+    private fun inkOnCut(data: ByteArray, cols: Int, rows: Int, p: Int, offsets: FloatArray?): Int =
+        (0 until cols).count { x ->
+            val y = (p + (offsets?.get(x)?.toInt() ?: 0)).coerceIn(0, rows - 1)
+            data[y * cols + x].toInt() != 0
+        }
+
+    const val NUDGE = 0.025 // the cut moves at most this share of the spread to avoid letters
     const val FOLD_STRIPS = 12
     const val FOLD_WINDOW = 0.06 // the gutter is searched within this share of the height around the fold
     const val MIN_FOLD_SLANT = 3.0 // px: smaller deviations are left alone

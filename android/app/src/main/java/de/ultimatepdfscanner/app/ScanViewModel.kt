@@ -121,17 +121,17 @@ fun seconds(ms: Int): String = String.format(java.util.Locale.getDefault(), "%.1
 
 data class Settings(
     val quality: ScanQuality = ScanQuality.STANDARD,
-    val language: String = "deu",
+    val language: String = "ita",
     val mode: Mode = Mode.COLOR, // filter of new documents: COLOR, GRAY or BW
     val enhance: Boolean = true, // automatic correction of new documents (shadows, artefacts, text contrast)
     val split: SplitMode = SplitMode.AUTO,
     val handwriting: Boolean = false,
-    val trigger: Trigger = Trigger.MANUAL,
+    val trigger: Trigger = Trigger.AUTO,
     val autoDelayMs: Int = AUTO_DELAY_DEFAULT_MS, // automatic shot: how long the page must lie still (200-1500 ms)
     val appLock: Boolean = false, // biometric lock when opening the app
     val cameraFocal: Double = Warp.DEFAULT_FOCAL, // focal length / sensor diagonal of the back camera, read from Camera2
     val export: ExportOptions = ExportOptions(), // last used export format and options (never the password)
-    val captureMode: CaptureMode = CaptureMode.DOCUMENT,
+    val captureMode: CaptureMode = CaptureMode.BOOK,
     val timer: Int = 0, // seconds between automatic shots (0 = off)
     val rtl: Boolean = false, // book mode: right-to-left reading order
     val uiLanguage: I18n.Choice = I18n.Choice.SYSTEM,
@@ -148,7 +148,11 @@ data class Work(val done: Int, val total: Int, val step: String)
 
 class ScanViewModel(app: Application) : AndroidViewModel(app) {
     val storage = Storage(app.filesDir)
-    private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE).also { p ->
+        // fork: once, also for an app already installed, start as a book scanner
+        if (!p.getBoolean("forkDefaults", false)) p.edit().putBoolean("forkDefaults", true)
+            .putString("captureMode", CaptureMode.BOOK.name).putString("trigger", Trigger.AUTO.name).putString("language", "ita").apply()
+    }
 
     private val _screen = MutableStateFlow<Screen>(Screen.Home)
     val screen: StateFlow<Screen> = _screen.asStateFlow()
@@ -655,6 +659,25 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         Log.i(TAG, "photo ${photo.id}: ${pages.size} page(s), ${image.cols()}x${image.rows()}, ${System.currentTimeMillis() - t0} ms, " +
             "words=${pages.map { it.words.size }}, rotation=${pages.map { it.rotation }}, steps=${steps.entries.joinToString { "${it.key}=${it.value}" }}")
         image.release()
+        // fork: the same spread shot twice (no page turn in between) is left out of the document
+        if (photo.split == SplitMode.BOOK && !photo.manual && !photo.digital) {
+            val now = storage.load(doc.id) ?: doc
+            val previous = now.photos.takeWhile { it.id != photo.id }.lastOrNull { p -> now.pages.any { it.photoId == p.id } }
+            if (previous != null && now.pages.none { it.photoId == photo.id }) {
+                val before = now.pages.filter { it.photoId == previous.id }.flatMap { storage.words(now, it) }.map { it.text }
+                val similarity = de.ultimatepdfscanner.core.Duplicate.similarity(before, pages.flatMap { it.words }.map { it.text })
+                Log.i(TAG, "photo ${photo.id}: similarity to ${previous.id} = %.2f".format(similarity))
+                if (similarity >= de.ultimatepdfscanner.core.Duplicate.THRESHOLD) {
+                    edit(doc.id) { d -> d.copy(photos = d.photos.map { if (it.id == photo.id) it.copy(processed = true) else it }).also(storage::save) }
+                    _message.value = "Doppione scartato: stessa doppia pagina di quella precedente"
+                    val turned = pages.lastOrNull()?.rotation
+                    pages.forEach { it.close() }
+                    setWork(doc.id, "")
+                    autoName(doc.id)
+                    return turned
+                }
+            }
+        }
         // pictures are stored as rendered (colour, no automatic correction): the text filters would bleach them
         edit(doc.id) { storage.putPages(it, photo, pages, if (picture) Mode.COLOR else mode, enhance && !picture, used, photo.manual) }
         val rotation = pages.lastOrNull()?.rotation
@@ -1235,7 +1258,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadSettings() = Settings(
         // first start on a weak phone: fast quality (5 MP), a page would otherwise take a minute there
         quality = enumPref("quality", if (Performance.weakDevice(getApplication())) ScanQuality.FAST else ScanQuality.STANDARD),
-        language = prefs.getString("language", "deu") ?: "deu",
+        language = prefs.getString("language", "ita") ?: "ita",
         // the former "Original" filter is colour without automatic correction
         mode = prefs.getString("mode", null)?.let { runCatching { Mode.valueOf(it) }.getOrNull() }?.takeIf { it != Mode.NONE && it != Mode.AUTO } ?: Mode.COLOR,
         enhance = prefs.getBoolean("enhance", true) && prefs.getString("mode", null) != Mode.NONE.name,
@@ -1243,7 +1266,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         handwriting = prefs.getBoolean("handwriting", false),
         // earlier versions had two switches (documents: steady page, books: page turn)
         trigger = prefs.getString("trigger", null)?.let { runCatching { Trigger.valueOf(it) }.getOrNull() }
-            ?: if (prefs.getBoolean("autoCapture", false) || prefs.getBoolean("pageTurn", false)) Trigger.AUTO else Trigger.MANUAL,
+            ?: Trigger.AUTO,
         autoDelayMs = prefs.getInt("autoDelayMs", AUTO_DELAY_DEFAULT_MS).coerceIn(AUTO_DELAY_MIN_MS, AUTO_DELAY_MAX_MS),
         appLock = prefs.getBoolean("appLock", false),
         cameraFocal = prefs.getFloat("cameraFocal", Warp.DEFAULT_FOCAL.toFloat()).toDouble(),
@@ -1255,8 +1278,8 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
             docxImages = prefs.getBoolean("exportDocxImages", false),
         ),
         // special modes are chosen for the occasion and not kept: the camera starts in DOCUMENT again
-        captureMode = enumPref("captureMode", CaptureMode.DOCUMENT).let {
-            if (it == CaptureMode.QR || it == CaptureMode.PASSPORT || it == CaptureMode.PICTURE) CaptureMode.DOCUMENT else it
+        captureMode = enumPref("captureMode", CaptureMode.BOOK).let {
+            if (it == CaptureMode.QR || it == CaptureMode.PASSPORT || it == CaptureMode.PICTURE) CaptureMode.BOOK else it
         },
         timer = prefs.getInt("timer", 0),
         rtl = prefs.getBoolean("rtl", false),

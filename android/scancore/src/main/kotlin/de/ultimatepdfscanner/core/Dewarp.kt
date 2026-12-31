@@ -132,6 +132,8 @@ object Dewarp {
         }
     }
 
+    private const val MAX_EDGE_SKEW = 0.12
+
     private fun dewarpBetweenEdges(image: Mat, edges: Edges?): Mat {
         edges ?: return image.clone()
         val n = edges.y1 - edges.y0 + 1
@@ -140,6 +142,11 @@ object Dewarp {
         val rx = DoubleArray(n) { edges.right(ys[it]) }
         val width = median(DoubleArray(n) { rx[it] - lx[it] }).roundToInt()
         if (width < 20) return image.clone()
+        // fork: how far a side edge wanders sideways, as a share of the page width
+        val skew = maxOf(lx.max() - lx.min(), rx.max() - rx.min()) / width
+        // safety net: such edges are not a page (measured: table taken for paper, 0.37); better a page
+        // left a little curved than one bent out of shape
+        if (skew > MAX_EDGE_SKEW) return image.clone()
 
         // arc length along both side edges -> output row spacing
         val dl = gradient(lx)

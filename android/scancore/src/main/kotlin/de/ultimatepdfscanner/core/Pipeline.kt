@@ -213,13 +213,14 @@ object Pipeline {
         val mask = det.mask ?: quadMask(image, quad).also { track(it) }
         val (spread, spreadMask) = Warp.warpQuadWithMask(image, mask, quad, SPREAD_MARGIN, focal)
         track(spread); track(spreadMask)
+        val paperMask = track(PaperMask.trim(spread, spreadMask))
         val gray = track(Enhance.toGray(spread))
         val fold = foldFor(gray, spreadMask, cfg.split)
         if (fold == null) {
             return@matScope listOf(finishPage(Warp.warpQuad(image, quad, focal = focal), cfg, engine, quad, progress))
         }
 
-        val parts = Spread.splitSpread(spread, spreadMask, fold)
+        val parts = Spread.splitSpread(spread, paperMask, fold)
         fun page(i: Int, pageCfg: PipelineConfig, pageEngine: OcrEngine?): PageResult {
             val (part, partMask) = parts[i]
             progress("Seite entzerren")

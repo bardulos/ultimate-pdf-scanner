@@ -45,7 +45,7 @@ object Borders {
         val ink = mat()
         Imgproc.adaptiveThreshold(gray, ink, 255.0, Imgproc.ADAPTIVE_THRESH_MEAN_C, Imgproc.THRESH_BINARY_INV, 25, 15.0)
         val letter = TextSize.charHeight(gray)
-        fun hasLetters(r: Rect): Boolean {
+        fun hasLetters(r: Rect, atLeast: Int = MIN_LETTERS, words: Boolean = false): Boolean {
             val lh = letter ?: return false
             val stats = mat()
             val n = Imgproc.connectedComponentsWithStats(track(ink.submat(r)), mat(), stats, mat(), 8, org.opencv.core.CvType.CV_32S)
@@ -53,8 +53,16 @@ object Borders {
             for (i in 1 until n) {
                 val ch = stats.get(i, Imgproc.CC_STAT_HEIGHT)[0]; val cw = stats.get(i, Imgproc.CC_STAT_WIDTH)[0]
                 if (ch in 0.5 * lh..2.0 * lh && cw <= 3 * ch && cw >= 1) count++
+                else if (words) {
+                    // fork: small print fuses into one mark per word on the reduced image (a page header
+                    // was painted over): such a mark counts as the letters it is long. Solid bars and
+                    // thin lines are no words (fill and thickness).
+                    val short = min(ch, cw); val long = max(ch, cw)
+                    val fill = stats.get(i, Imgproc.CC_STAT_AREA)[0] / (ch * cw)
+                    if (short in 0.5 * lh..2.0 * lh && long <= WORD_LENGTH * lh && fill in WORD_FILL) count += (long / short).toInt()
+                }
             }
-            return count >= MIN_LETTERS
+            return count >= atLeast
         }
         fun px(x: Int, y: Int) = data[y * w + x].toInt() and 0xff
         var painted = 0
@@ -87,8 +95,22 @@ object Borders {
                         0 -> Rect(from, 0, to - from, d); 1 -> Rect(from, h - d, to - from, d)
                         2 -> Rect(0, from, d, to - from); else -> Rect(w - d, from, d, to - from)
                     }
-                    if (hasLetters(small)) continue
-                } else if (sharpFold && smooth.indices.minBy { smooth[it] } > 0) continue // a trough, not the strip at the cut
+                    if (hasLetters(small, words = true)) continue
+                } else {
+                    if (sharpFold && smooth.indices.minBy { smooth[it] } > 0) continue // a trough, not the strip at the cut
+                    // fork: our own line ends reach into the gutter shade and lost 1-5 letters. Shade rising
+                    // right up to the cut is our curled page: one letter keeps the strip. A trough further
+                    // in has the other page behind it, unless the text goes on inside it.
+                    val atCut = smooth.indices.minBy { smooth[it] } == 0
+                    val d = edge + 1
+                    val inside = ((letter ?: 0.0) * 2).roundToInt().coerceIn(0, across - d)
+                    val from0 = if (atCut) 0 else d
+                    val depth0 = if (atCut) d + inside else inside
+                    if (depth0 > 0 && hasLetters(when (side) {
+                            0 -> Rect(from, from0, to - from, depth0); 1 -> Rect(from, h - from0 - depth0, to - from, depth0)
+                            2 -> Rect(from0, from, depth0, to - from); else -> Rect(w - from0 - depth0, from, depth0, to - from)
+                        }, atLeast = 1)) continue
+                }
                 painted++
                 // paint [0, edge] of this strip at full resolution
                 val depth = ((edge + 1) / scale).roundToInt()
@@ -194,6 +216,8 @@ object Borders {
         return e.takeIf { it < profile.size * EDGE_STRIP }
     }
 
+    const val WORD_LENGTH = 10.0 // a fused word is at most this many letter heights long
+    val WORD_FILL = 0.25..0.75 // share of its box a fused word covers
     const val MIN_LETTERS = 3 // this many letter-sized marks make a strip text, which is kept
 
     const val EDGE_STRIP = 0.125 // a dark strip at the very border is at most this share of the searched band (2 % of the page)

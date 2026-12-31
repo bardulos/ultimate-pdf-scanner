@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
-    <!-- local network only: "An PC senden" serves files in the Wi-Fi; OCR language downloads on request -->
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- fork: offline app, so that neither ML Kit nor ONNX Runtime telemetry can send anything -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
 
     <application
         android:name=".ScanApp"
@@ -13,6 +14,11 @@
         android:label="Ultimate PDF Scanner"
         android:largeHeap="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <provider
+            android:name="ai.onnxruntime.TelemetryInitializer"
+            android:authorities="${applicationId}.onnxruntime-telemetry"
+            tools:node="remove" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

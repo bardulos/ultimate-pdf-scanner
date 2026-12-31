@@ -24,7 +24,7 @@ object QuickAccess {
 
     /** Camera mode for a start value. */
     fun mode(start: String?): CaptureMode? = when (start) {
-        "scan" -> CaptureMode.DOCUMENT
+        "scan" -> CaptureMode.BOOK
         "book" -> CaptureMode.BOOK
         "qr" -> CaptureMode.QR
         else -> null

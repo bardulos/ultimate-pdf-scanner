@@ -3,6 +3,7 @@ package de.ultimatepdfscanner.core
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
@@ -13,6 +14,7 @@ import kotlin.math.min
 enum class Mode { AUTO, COLOR, GRAY, BW, NONE }
 
 object Enhance {
+    const val PAPER_MARGIN = 18.0 // fork: measured on the user's M52 photos
     const val PAPER_WHITE_PERCENTILE = 30.0 // this share of the paper pixels (incl. the grey halo next to text) still ends up pure white
     const val COLORFUL_MIN_SHARE = 0.01 // measured: O'Reilly cover 1.7 %, text pages with coloured figures and yellowed book pages 0 %; pages with at least this share of coloured areas get the global colour correction
     const val COLOR_BORDER = 0.08 // ignored margin on each side when looking for colour
@@ -392,6 +394,70 @@ object Enhance {
             return@matScope colorFlatten(original)
         }
         val (black, white) = levels(gray)
-        if (mode == Mode.COLOR) applyLevels(flat, black, white) else applyLevels(gray, black, white)
+        // fork: a little below the measured white, the mottled grey between the lines turns white
+        val paperWhite = max(black + 30, white - PAPER_MARGIN)
+        val out = if (mode == Mode.COLOR) applyLevels(flat, black, paperWhite) else applyLevels(gray, black, paperWhite)
+        original?.let { keepBars(out, it) }
+        out
+    }
+
+    private const val BAR_WORK_WIDTH = 900 // analysis width
+    private const val BAR_DARK = 0.75 // darker than this share of the surrounding paper
+    private const val BAR_MIN_DARK_SHARE = 0.5 // of its box; lines of text reach about a third
+    private const val BAR_MIN_STROKES = 14 // light strokes crossed by the middle line
+    private const val BAR_LEVEL = 80.0 // grey the bar gets in the output, under white lettering
+
+    /**
+     * fork: a solid bar with light lettering (table title) is not paper: flattening bleached it and the
+     * white words with it. Such bars are taken from the [original] again, with their contrast stretched.
+     * Only wide, low, mostly dark shapes away from the border qualify.
+     */
+    private fun MatScope.keepBars(out: Mat, original: Mat) {
+        val full = track(toGray(original))
+        val scale = min(1.0, BAR_WORK_WIDTH.toDouble() / full.cols())
+        val small = mat()
+        Imgproc.resize(full, small, Size(), scale, scale, Imgproc.INTER_AREA)
+        fun rect(w: Int, h: Int) = track(Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(w.toDouble(), h.toDouble())))
+        val w = small.cols(); val h = small.rows()
+        val paper = mat()
+        Imgproc.morphologyEx(small, paper, Imgproc.MORPH_CLOSE, rect(odd(w / 20), odd(w / 20)))
+        val limit = mat(); paper.convertTo(limit, -1, BAR_DARK)
+        val dark = mat(); Core.compare(small, limit, dark, Core.CMP_LT)
+        val solid = mat()
+        Imgproc.morphologyEx(dark, solid, Imgproc.MORPH_CLOSE, rect(7, 7)) // the letters' holes
+        Imgproc.morphologyEx(solid, solid, Imgproc.MORPH_OPEN, rect(25, 17)) // letters, words and rules
+        val labels = mat(); val stats = mat()
+        val n = Imgproc.connectedComponentsWithStats(solid, labels, stats, mat(), 8, CvType.CV_32S)
+        for (i in 1 until n) {
+            fun stat(k: Int) = stats.get(i, k)[0].toInt()
+            val x = stat(Imgproc.CC_STAT_LEFT); val y = stat(Imgproc.CC_STAT_TOP)
+            val bw = stat(Imgproc.CC_STAT_WIDTH); val bh = stat(Imgproc.CC_STAT_HEIGHT)
+            if (x <= 1 || y <= 1 || x + bw >= w - 1 || y + bh >= h - 1) continue
+            if (bw < 0.25 * w || bh < 0.012 * w || bh > 0.08 * w || bw < 5 * bh) continue
+            val box = Rect(x, y, bw, bh)
+            if (Core.countNonZero(track(dark.submat(box))) < BAR_MIN_DARK_SHARE * bw * bh) continue
+            val part = mat()
+            Core.compare(track(labels.submat(box)), Scalar(i.toDouble()), part, Core.CMP_EQ)
+            val to = Rect((x / scale).toInt(), (y / scale).toInt(), (bw / scale).toInt(), (bh / scale).toInt())
+            to.width = min(to.width, full.cols() - to.x); to.height = min(to.height, full.rows() - to.y)
+            val mask = mat()
+            Imgproc.resize(part, mask, to.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
+            val src = track(full.submat(to))
+            val hist = histogram(src)
+            val low = histPercentile(hist, 40.0).toDouble(); val high = histPercentile(hist, 97.0).toDouble()
+            if (high - low < 25) continue // no lettering on it
+            // a line of words, not a logo or a rule on a footer bar: many light strokes along the middle
+            val strokes = listOf(0.4, 0.5, 0.6).map { at ->
+                val line = ByteArray(src.cols()).also { src.get((src.rows() * at).toInt(), 0, it) }
+                val light = line.map { (it.toInt() and 0xff) > (low + high) / 2 }
+                (1 until light.size).count { light[it] && !light[it - 1] }
+            }.sorted()[1]
+            if (strokes < BAR_MIN_STROKES) continue
+            val gain = (255.0 - BAR_LEVEL) / (high - low)
+            val bar = mat()
+            src.convertTo(bar, -1, gain, BAR_LEVEL - low * gain)
+            if (out.channels() == 3) Imgproc.cvtColor(bar, bar, Imgproc.COLOR_GRAY2BGR)
+            bar.copyTo(track(out.submat(to)), mask)
+        }
     }
 }

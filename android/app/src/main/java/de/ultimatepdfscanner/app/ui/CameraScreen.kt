@@ -14,6 +14,8 @@ import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -135,6 +137,7 @@ import de.ultimatepdfscanner.app.Screen
 import de.ultimatepdfscanner.core.Detect
 import de.ultimatepdfscanner.core.DocType
 import de.ultimatepdfscanner.core.PageTurn
+import de.ultimatepdfscanner.core.SharpGate
 import de.ultimatepdfscanner.core.SplitMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -147,6 +150,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 import android.util.Size as AndroidSize
+import android.os.SystemClock
+import android.util.Log
+import androidx.exifinterface.media.ExifInterface
+import de.ultimatepdfscanner.core.Deblur
+import de.ultimatepdfscanner.core.Quality
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.opencv.imgcodecs.Imgcodecs
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import de.ultimatepdfscanner.app.Trigger
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.material.icons.filled.TouchApp
@@ -162,7 +177,8 @@ private class FrameQuad(val pts: FloatArray, val time: Long)
 
 /** What one analysed preview frame showed. */
 /** [brightness]: mean of the frame, 0..255 (the auto exposure already did what it could). */
-private class FrameInfo(val quad: FrameQuad?, val motion: Double, val code: com.google.zxing.Result?, val brightness: Double)
+private class FrameInfo(val quad: FrameQuad?, val motion: Double, val code: com.google.zxing.Result?, val brightness: Double,
+                        val sharpness: Double = 0.0)
 
 /** Modes available when pages are added to an existing document / a session already started. */
 private val PAGE_MODES = listOf(CaptureMode.DOCUMENT, CaptureMode.BOOK)
@@ -192,6 +208,9 @@ fun CameraScreen(vm: ScanViewModel, docId: String?, retakePhotoId: String? = nul
     var count by remember { mutableIntStateOf(0) }
     var lastPhoto by remember { mutableStateOf<File?>(null) }
     var capturing by remember { mutableStateOf(false) }
+    var lastMotion by remember { mutableStateOf(0.0) }
+    val sharpGate = remember { SharpGate() }
+    var lastTriggerLog by remember { mutableLongStateOf(0L) }
     var quad by remember { mutableStateOf<FrameQuad?>(null) }
     var stableSince by remember { mutableLongStateOf(0L) }
     var lastShot by remember { mutableLongStateOf(0L) }
@@ -264,14 +283,18 @@ fun CameraScreen(vm: ScanViewModel, docId: String?, retakePhotoId: String? = nul
     fun capture() {
         if (capturing || !granted || mode == CaptureMode.QR) return
         capturing = true
-        sound.play(MediaActionSound.SHUTTER_CLICK)
-        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        scope.launch { flash.snapTo(0.8f); flash.animateTo(0f, tween(250)) }
+        // click and flash tell the user "now you may move": only once the photo exists
+        fun feedback() {
+            sound.play(MediaActionSound.SHUTTER_CLICK)
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            scope.launch { flash.snapTo(0.8f); flash.animateTo(0f, tween(250)) }
+        }
         if (mode == CaptureMode.PASSPORT) { // processed right here, not in the document pipeline
             val tmp = File(context.cacheDir, "passport.jpg")
             imageCapture.takePicture(ImageCapture.OutputFileOptions.Builder(tmp).build(), ContextCompat.getMainExecutor(context),
                 object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        feedback()
                         processingPhoto = true
                         scope.launch {
                             val photo = PassportCapture.process(context, tmp)
@@ -286,10 +309,30 @@ fun CameraScreen(vm: ScanViewModel, docId: String?, retakePhotoId: String? = nul
         }
         val doc = vm.cameraDocument(mode.docType)
         val (photoId, file) = vm.nextPhotoFile(doc)
+        val requested = SystemClock.elapsedRealtime()
+        scope.launch {
+        val focus = focusOnPage(context, camera)
+        val focused = SystemClock.elapsedRealtime()
+        // focusing takes a moment: the hand may have moved since the trigger
+        if (mode == CaptureMode.BOOK) withTimeoutOrNull(STILL_TIMEOUT_MS) {
+            do delay(80) while (!pageTurn.isStill(lastMotion) || !sharpGate.isSharp())
+        }
+        val steady = SystemClock.elapsedRealtime()
+        val motionAtShot = lastMotion
+        var started = 0L
         imageCapture.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageSavedCallback {
+                override fun onCaptureStarted() { started = SystemClock.elapsedRealtime() }
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    feedback()
                     capturing = false
+                    val saved = SystemClock.elapsedRealtime()
+                    scope.launch {
+                        val q = withContext(Dispatchers.Default) { shotQuality(file) }
+                        Log.i(TAG, "shot ${file.name}: focus=$focus ${focused - requested} ms, still ${steady - focused} ms, exposureStart ${started - steady} ms, " +
+                            "saved ${saved - steady} ms, motion=%.2f, blur=%.2f, exposure=${q.exposure}, iso=${q.iso}".format(motionAtShot, q.blur))
+                        if (q.blur > Quality.STRONG_BLUR) vm.toast("Foto forse sfocata: controlla prima di voltare pagina")
+                    }
                     if (retakePhotoId != null) { // one shot replaces the page, then back to the overview
                         vm.retakeTaken(doc.id, retakePhotoId, photoId)
                         vm.goBack()
@@ -312,6 +355,7 @@ fun CameraScreen(vm: ScanViewModel, docId: String?, retakePhotoId: String? = nul
                 }
                 override fun onError(e: ImageCaptureException) { capturing = false }
             })
+        }
     }
     val currentCapture by rememberUpdatedState(::capture)
 
@@ -337,7 +381,8 @@ fun CameraScreen(vm: ScanViewModel, docId: String?, retakePhotoId: String? = nul
             withFrameMillis { }
             val now = System.currentTimeMillis()
             shotProgress = when {
-                quad == null || capturing -> 0f
+                quad == null -> 0f
+                capturing -> 1f // yellow until the photo exists: keep still
                 mode == CaptureMode.BOOK -> if (pageTurnOn) pageTurn.progress(now) else 0f
                 autoCapture && stableSince > 0L && now - lastShot >= AUTO_PAUSE_MS -> ((now - stableSince).toFloat() / stableMs).coerceIn(0f, 1f)
                 else -> 0f
@@ -412,10 +457,20 @@ fun CameraScreen(vm: ScanViewModel, docId: String?, retakePhotoId: String? = nul
                                 code = info.code
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             }
+                            if (modeRef.get() == CaptureMode.BOOK) {
+                                lastMotion = info.motion
+                                sharpGate.add(info.sharpness, info.motion, System.currentTimeMillis())
+                            }
                             if (modeRef.get() == CaptureMode.BOOK && settings.trigger == Trigger.AUTO) {
-                                val shoot = pageTurn.update(info.motion, info.quad != null, System.currentTimeMillis())
+                                val now = System.currentTimeMillis()
+                                val shoot = pageTurn.update(info.motion, info.quad != null, now)
                                 turnPhase = pageTurn.phase
-                                if (shoot && !capturing) currentCapture()
+                                if (now - lastTriggerLog >= 500) { // why does it (not) shoot?
+                                    lastTriggerLog = now
+                                    Log.i(TAG, "auto: phase=${pageTurn.phase} page=${info.quad != null} motion=%.2f sharp=%.0f ready=$shoot capturing=$capturing".format(info.motion, info.sharpness))
+                                }
+                                if (!shoot) sharpGate.release()
+                                else if (!capturing && sharpGate.allow(now)) currentCapture()
                             }
                         }
                         when (mode) {
@@ -850,6 +905,59 @@ private fun QrFinder() {
     }
 }
 
+private const val TAG = "UltimatePDFScanner"
+private const val FOCUS_TIMEOUT_MS = 1500L
+private const val STILL_TIMEOUT_MS = 1000L
+
+/** Variance of the Laplacian in the middle of a preview frame: higher is sharper. */
+private fun previewSharpness(bgr: Mat): Double {
+    val middle = bgr.submat(bgr.rows() / 5, bgr.rows() * 4 / 5, bgr.cols() / 5, bgr.cols() * 4 / 5)
+    val gray = Mat()
+    Imgproc.cvtColor(middle, gray, Imgproc.COLOR_BGR2GRAY)
+    val lap = Mat()
+    Imgproc.Laplacian(gray, lap, CvType.CV_64F)
+    val mean = org.opencv.core.MatOfDouble()
+    val dev = org.opencv.core.MatOfDouble()
+    Core.meanStdDev(lap, mean, dev)
+    val sd = dev.toArray()[0]
+    listOf(middle, gray, lap, mean, dev).forEach { it.release() }
+    return sd * sd
+}
+
+/** Autofocus and exposure on the page before the shot; off the centre, where a book has its gutter. */
+private suspend fun focusOnPage(context: android.content.Context, camera: Camera?): String {
+    val control = camera?.cameraControl ?: return "nocamera"
+    val point = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.35f, 0.35f)
+    val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+        .setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+    return withTimeoutOrNull(FOCUS_TIMEOUT_MS) {
+        suspendCancellableCoroutine<String> { c ->
+            val future = runCatching { control.startFocusAndMetering(action) }.getOrNull()
+            if (future == null) c.resume("error")
+            else future.addListener({
+                c.resume(runCatching { if (future.get().isFocusSuccessful) "ok" else "failed" }.getOrDefault("error"))
+            }, ContextCompat.getMainExecutor(context))
+        }
+    } ?: "timeout"
+}
+
+private class ShotQuality(val blur: Double, val exposure: String?, val iso: String?)
+
+/** Blur (sigma in px, sharper of two patches away from the gutter) and exposure of a saved photo. */
+private fun shotQuality(file: File): ShotQuality = runCatching {
+    val exif = ExifInterface(file.path)
+    val gray = Imgcodecs.imread(file.path, Imgcodecs.IMREAD_GRAYSCALE)
+    val side = minOf(gray.rows(), gray.cols()) / 3
+    val blur = listOf(0.3, 0.7).minOf { f ->
+        val x = (gray.cols() * f).toInt() - side / 2
+        val y = (gray.rows() * f).toInt() - side / 2
+        val patch = gray.submat(y, y + side, x, x + side)
+        Deblur.estimateBlur(patch).also { patch.release() }
+    }
+    gray.release()
+    ShotQuality(blur, exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME), exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY))
+}.getOrElse { ShotQuality(0.0, null, null) }
+
 private fun maxMove(a: FloatArray, b: FloatArray) = (0 until 4).maxOf { hypot(a[2 * it] - b[2 * it], a[2 * it + 1] - b[2 * it + 1]) }
 
 /** Focal length / sensor diagonal of the bound camera (for the page aspect ratio), via Camera2. */
@@ -877,7 +985,9 @@ private fun CameraPreview(imageCapture: ImageCapture, front: Boolean, mode: Atom
     // (re)bind when the lens or the capture resolution changes
     DisposableEffect(front, imageCapture) {
         val future = ProcessCameraProvider.getInstance(context)
+        var disposed = false
         future.addListener({
+            if (disposed) return@addListener
             val provider = future.get()
             val preview = Preview.Builder()
                 .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build())
@@ -895,7 +1005,10 @@ private fun CameraPreview(imageCapture: ImageCapture, front: Boolean, mode: Atom
             val selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
             runCatching { provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture, analysis) }.getOrNull()?.let { cameraCallback(it) }
         }, ContextCompat.getMainExecutor(context))
-        onDispose { }
+        onDispose {
+            disposed = true
+            if (future.isDone) future.get().unbindAll()
+        }
     }
     AndroidView(modifier = Modifier.fillMaxSize(), factory = { view })
 }
@@ -927,9 +1040,10 @@ private fun analyze(proxy: ImageProxy, mode: CaptureMode, motion: PageTurn): Fra
         CaptureMode.PASSPORT -> FrameInfo(null, 0.0, null, brightness)
         else -> {
             val m = if (mode == CaptureMode.BOOK) motion.motion(upright) else 0.0
+            val sharp = if (mode == CaptureMode.BOOK) previewSharpness(upright) else 0.0
             val q = Detect.previewQuad(upright)
             val fq = q?.let { FrameQuad(FloatArray(8) { i -> (if (i % 2 == 0) q[i / 2].x / upright.cols() else q[i / 2].y / upright.rows()).toFloat() }, System.currentTimeMillis()) }
-            FrameInfo(fq, m, null, brightness)
+            FrameInfo(fq, m, null, brightness, sharp)
         }
     }
     upright.release()
